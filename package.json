@@ -1,0 +1,21 @@
+{
+  "name": "callcenter-motocarros",
+  "version": "1.0.0",
+  "description": "Servidor de call center con IA para servicio de motocarros en Colombia",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "fastify": "^4.28.0",
+    "@fastify/websocket": "^8.3.1",
+    "@fastify/formbody": "^7.4.0",
+    "twilio": "^5.3.3",
+    "@deepgram/sdk": "^3.9.0",
+    "elevenlabs": "^1.50.4",
+    "openai": "^4.67.0",
+    "@supabase/supabase-js": "^2.45.0",
+    "dotenv": "^16.4.5"
+  }
+}
