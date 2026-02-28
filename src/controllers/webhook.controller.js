@@ -4,14 +4,12 @@ const logger = require('../utils/logger')
 const { generarTwiMLStream, generarTwiMLError } = require('../services/twilio/twilio.service')
 const { crearConexionDeepgram, enviarAudio, cerrarConexion: cerrarDeepgram } = require('../services/deepgram/deepgram.service')
 const { generarRespuesta } = require('../services/openrouter/openrouter.service')
-const { textToSpeechStream } = require('../services/elevenlabs/elevenlabs.service')
+const { textToSpeechStream, getACKAudioChunks } = require('../services/elevenlabs/elevenlabs.service')
 const {
   buscarOCrearCliente,
-  obtenerSiguienteTurno,
-  buscarConductorDisponible,
   crearServicio,
   guardarLlamada,
-  crearNotificacion,
+  actualizarNombreCliente,
 } = require('../services/supabase/supabase.service')
 const { env } = require('../config/env')
 
@@ -72,12 +70,16 @@ async function manejarStream(connection, request) {
 
     // Datos del cliente y servicio
     clienteId: null,
+    clienteNombre: null,       // Nombre del cliente (si está registrado o lo proporciona)
+    esNuevoCliente: false,     // true si es la primera llamada
+    _promesaCliente: null,     // Promise de buscarOCrearCliente (para await en saludo)
     servicioId: null,
-    conductorAsignado: null,
-    turnoAsignado: null,
+    servicioRegistrado: false, // true cuando el servicio ya fue creado en BD
+    cerrarTrasAudio: false,    // true cuando hay que colgar al terminar el audio de despedida
 
     // Datos extraídos de la conversación
     origenExtractado: null,
+    origenConfirmado: false,   // true cuando el cliente confirmó explícitamente el lugar de recogida
     destinoExtractado: null,
 
     // Historial de mensajes para Gemini (mantiene contexto)
@@ -91,9 +93,10 @@ async function manejarStream(connection, request) {
     procesando: false,       // Evita respuestas simultáneas
     llamadaActiva: true,
     _finalizando: false,     // Flag para evitar doble finalización
-    botHablando: false,      // True mientras el bot reproduce audio (silencia Deepgram)
-    _botHablandoTimer: null, // Timer para reactivar Deepgram tras el audio del bot
-    _audioPackets: 0,        // Contador de paquetes de audio (diagnóstico)
+    botHablando: false,        // True mientras el bot reproduce audio (silencia Deepgram)
+    _botHablandoTimer: null,   // Timer para reactivar Deepgram tras el audio del bot
+    _ackInterimEnviado: false, // True si ya se envió ACK al detectar el primer interim del turno
+    _audioPackets: 0,          // Contador de paquetes de audio (diagnóstico)
   }
 
   logger.info('Nueva conexión WebSocket de Twilio aceptada')
@@ -132,20 +135,38 @@ async function manejarStream(connection, request) {
           break
 
         case 'mark':
-          // Marca de sincronización: audio del bot terminó de reproducirse
+          // Marca de sincronización: audio del bot terminó de reproducirse en Twilio
           logger.llamada(sesion.callSid, `Marca recibida: ${mensaje.mark?.name}`)
           if (mensaje.mark?.name === 'audio-completado') {
-            // Esperar 400ms para que desaparezca el eco, luego aceptar transcripciones
             if (sesion._botHablandoTimer) clearTimeout(sesion._botHablandoTimer)
-            sesion._botHablandoTimer = setTimeout(() => {
-              sesion.botHablando = false
-              sesion._botHablandoTimer = null
-              // Descartar texto acumulado durante el habla del bot (eco)
-              if (sesion.deepgramConexion?.resetearAcumulador) {
-                sesion.deepgramConexion.resetearAcumulador()
-              }
-              logger.llamada(sesion.callSid, 'Escuchando al cliente...')
-            }, 400)
+
+            if (sesion.cerrarTrasAudio) {
+              // El audio de despedida terminó de reproducirse — ahora sí cerramos.
+              // Esperamos 500ms extra para que el parlante del teléfono termine.
+              sesion._botHablandoTimer = setTimeout(async () => {
+                sesion._botHablandoTimer = null
+                logger.llamada(sesion.callSid, 'Audio de despedida completado — colgando')
+                await finalizarSesion(sesion)
+                try {
+                  if (connection.socket.readyState === 1) {
+                    connection.socket.close()
+                  }
+                } catch {
+                  // El cliente ya colgó primero
+                }
+              }, 500)
+            } else {
+              // Audio normal: reactivar Deepgram después de 800ms (eco del altavoz)
+              sesion._botHablandoTimer = setTimeout(() => {
+                sesion.botHablando = false
+                sesion._botHablandoTimer = null
+                sesion._ackInterimEnviado = false
+                if (sesion.deepgramConexion?.resetearAcumulador) {
+                  sesion.deepgramConexion.resetearAcumulador()
+                }
+                logger.llamada(sesion.callSid, 'Escuchando al cliente...')
+              }, 800)
+            }
           }
           break
 
@@ -201,15 +222,26 @@ async function manejarInicio(sesion, mensaje, connection) {
     // Callback: error en Deepgram
     (error) => {
       logger.error(`Error crítico Deepgram [${callSid}]: ${error.message}`)
+    },
+    // Callback: primer interim del turno → ACK inmediato sin esperar is_final
+    () => {
+      if (!sesion.procesando && !sesion.botHablando && !sesion._ackInterimEnviado) {
+        sesion._ackInterimEnviado = true
+        enviarACKInterim(sesion, connection)
+      }
     }
   )
 
-  // Buscar o crear cliente en Supabase de forma asíncrona (no bloquea el saludo)
+  // Buscar o crear cliente en Supabase. Guardamos la promesa para que
+  // enviarSaludoInicial pueda esperarla y personalizar el saludo con el nombre.
   if (sesion.telefonoLlamante !== 'desconocido') {
-    buscarOCrearCliente(sesion.telefonoLlamante)
+    sesion._promesaCliente = buscarOCrearCliente(sesion.telefonoLlamante)
       .then((cliente) => {
         sesion.clienteId = cliente.id
-        logger.llamada(callSid, `Cliente: ${cliente.id} | nuevo: ${cliente.es_nuevo}`)
+        sesion.clienteNombre = cliente.nombre || null
+        sesion.esNuevoCliente = cliente.es_nuevo
+        logger.llamada(callSid, `Cliente: ${cliente.id} | nuevo: ${cliente.es_nuevo} | nombre: ${cliente.nombre || 'sin nombre'}`)
+        return cliente
       })
       .catch((error) => {
         logger.error(`Error al identificar cliente [${callSid}]: ${error.message}`)
@@ -250,33 +282,52 @@ function manejarMedia(sesion, mensaje) {
 // ─────────────────────────────────────────────────────────────
 
 /**
+ * Retorna el saludo horario correcto según la hora actual en Bogotá (UTC-5, sin horario de verano).
+ * @returns {'buenos días'|'buenas tardes'|'buenas noches'}
+ */
+function obtenerSaludoHorario() {
+  const horaBogota = new Date(Date.now() - 5 * 60 * 60 * 1000).getUTCHours()
+  if (horaBogota >= 6 && horaBogota < 12) return 'buenos días'
+  if (horaBogota >= 12 && horaBogota < 19) return 'buenas tardes'
+  return 'buenas noches'
+}
+
+/**
  * Genera y envía el saludo inicial al cliente cuando comienza la llamada.
- * Gemini recibirá un mensaje de sistema indicando que acaba de conectar.
+ * El texto del saludo se construye en código (formato fijo) para garantizar
+ * consistencia — Gemini no participa en esta parte.
  */
 async function enviarSaludoInicial(sesion, connection) {
   try {
-    logger.llamada(sesion.callSid, 'Generando saludo inicial...')
+    logger.llamada(sesion.callSid, 'Enviando saludo inicial...')
 
-    // Mensaje ficticio de inicio para que Gemini genere el saludo
-    const mensajeInicio = { role: 'user', content: '[INICIO_LLAMADA: el cliente acaba de conectar, saluda y pregunta por origen y destino]' }
-    sesion.historialConversacion.push(mensajeInicio)
+    // Esperar datos del cliente con un máximo de 1500ms.
+    // El lookup de BD suele completarse en <200ms, así que casi siempre llega a tiempo.
+    if (sesion._promesaCliente) {
+      await Promise.race([
+        sesion._promesaCliente,
+        new Promise((r) => setTimeout(r, 1500)),
+      ])
+    }
 
-    const respuesta = await generarRespuesta(sesion.historialConversacion)
+    const saludo = obtenerSaludoHorario()
 
-    // Agregar respuesta de la IA al historial
-    sesion.historialConversacion.push({ role: 'assistant', content: respuesta.texto })
-    sesion.transcripcionCompleta.push(`Operador: ${respuesta.texto}`)
+    // Construir saludo estandarizado según si conocemos el nombre o no
+    const textoSaludo = sesion.clienteNombre
+      ? `Hola ${sesion.clienteNombre}, ${saludo}. En que lugar lo recogemos?`
+      : `Hola, ${saludo}. Servicio de motocarros. Me regala su nombre, por favor?`
 
-    // Actualizar datos si Gemini ya detectó algo (poco probable en el saludo)
-    actualizarDatosExtraidos(sesion, respuesta)
+    // Agregar al historial para que Gemini tenga contexto en los turnos siguientes
+    sesion.historialConversacion.push({ role: 'user', content: '[INICIO_LLAMADA: el cliente acaba de conectar]' })
+    sesion.historialConversacion.push({ role: 'assistant', content: textoSaludo })
+    sesion.transcripcionCompleta.push(`Operador: ${textoSaludo}`)
 
-    logger.llamada(sesion.callSid, `Saludo: "${respuesta.texto}"`)
+    logger.llamada(sesion.callSid, `Saludo: "${textoSaludo}"`)
 
-    await enviarAudioATwilio(sesion, respuesta.texto, connection)
+    await enviarAudioATwilio(sesion, textoSaludo, connection)
   } catch (error) {
     logger.error(`Error enviando saludo inicial [${sesion.callSid}]: ${error.message}`)
-    // Intentar con mensaje de fallback directo
-    await enviarAudioATwilio(sesion, 'Buenas, servicio de mototaxis. En que le puedo ayudar hoy?', connection)
+    await enviarAudioATwilio(sesion, 'Hola, buenas. Servicio de motocarros, en que le puedo ayudar?', connection)
       .catch(() => {})
   }
 }
@@ -306,59 +357,76 @@ async function procesarTranscripcion(sesion, texto, connection) {
   sesion.transcripcionCompleta.push(`Cliente: ${texto}`)
   logger.llamada(sesion.callSid, `Procesando: "${texto}"`)
 
+  // ACK: si ya se envió al detectar el primer interim, no repetirlo.
+  // Si no se envió (is_final llegó muy rápido sin interim previo), enviarlo ahora.
+  if (sesion._ackInterimEnviado) {
+    // ACK ya está en el buffer de Twilio — solo activar botHablando para suprimir eco
+    sesion._ackInterimEnviado = false
+    if (sesion._botHablandoTimer) { clearTimeout(sesion._botHablandoTimer); sesion._botHablandoTimer = null }
+    sesion.botHablando = true
+  } else {
+    enviarACKDesdeCache(sesion, connection)
+  }
+
   try {
     // Agregar mensaje del cliente al historial de conversación
     sesion.historialConversacion.push({ role: 'user', content: texto })
 
-    // Preparar contexto para Gemini (turno ya conocido de un intercambio anterior)
-    let contexto = {}
-    if (sesion.turnoAsignado) {
-      contexto = {
-        turnoAsignado: sesion.turnoAsignado,
-        conductorDisponible: sesion.conductorAsignado !== null,
+    // Preparar contexto para Gemini
+    const contexto = {
+      clienteNombre: sesion.clienteNombre,
+      esNuevoCliente: sesion.esNuevoCliente,
+    }
+
+    // Llamada a Gemini: extrae nombre/origen/destino y genera respuesta conversacional
+    let respuesta = await generarRespuesta(sesion.historialConversacion, contexto)
+
+    // Actualizar datos extraídos (nombre, origen, destino)
+    const origenAntes = sesion.origenExtractado
+    actualizarDatosExtraidos(sesion, respuesta)
+
+    // Safety net: si Gemini no detectó la confirmación (ej: "sí, correcto, Aló, Aló" confunde al modelo),
+    // verificar por keywords en el texto del cliente.
+    // Solo aplica si el origen no cambió en este turno (eso sería una corrección, no confirmación).
+    const origenNoEsCambio = !(origenAntes && sesion.origenExtractado && origenAntes !== sesion.origenExtractado)
+    // origenAntes garantiza que ya había un origen antes de este turno (no es la primera captura)
+    if (!sesion.origenConfirmado && origenAntes && sesion.origenExtractado && !sesion.servicioRegistrado && origenNoEsCambio) {
+      const KEYWORDS_CONFIRMACION = /\b(s[íi]|correcto|listo|dale|claro|ok)\b/i
+      if (KEYWORDS_CONFIRMACION.test(texto)) {
+        sesion.origenConfirmado = true
+        logger.llamada(sesion.callSid, `Origen confirmado (safety net keyword): "${sesion.origenExtractado}"`)
       }
     }
 
-    // Primera llamada a Gemini: extrae origen/destino o responde con contexto ya existente
-    let respuesta = await generarRespuesta(sesion.historialConversacion, contexto)
+    // Ignorar siempre el 'finalizar' que Gemini devuelve en su JSON.
+    // La llamada SOLO termina cuando el CÓDIGO confirma el servicio (origen capturado).
+    // Esto evita que Gemini cierre la llamada prematuramente por confusión de contexto.
+    respuesta.finalizar = false
 
-    // Actualizar datos extraídos (origen, destino, turno, finalizar)
-    actualizarDatosExtraidos(sesion, respuesta)
+    // Registrar el servicio SOLO cuando el cliente haya confirmado explícitamente el origen.
+    // Esto permite que el cliente corrija el lugar antes de que quede registrado.
+    if (sesion.origenExtractado && sesion.origenConfirmado && !sesion.servicioRegistrado) {
+      sesion.servicioRegistrado = true
 
-    // Si Gemini acaba de extraer origen+destino por primera vez, consultar la BD
-    // de inmediato y regenerar la respuesta con el número de turno real.
-    // Esto evita que Gemini invente el número o que requiera un segundo mensaje del cliente.
-    if (sesion.origenExtractado && sesion.destinoExtractado && !sesion.turnoAsignado) {
-      logger.llamada(sesion.callSid, 'Origen y destino extraídos, consultando turno y conductor...')
-
-      const [turno, conductor] = await Promise.all([
-        obtenerSiguienteTurno(),
-        buscarConductorDisponible(),
-      ])
-
-      sesion.turnoAsignado = turno
-      sesion.conductorAsignado = conductor
-      logger.llamada(sesion.callSid, `Turno #${turno} | Conductor: ${conductor?.nombre_completo || 'ninguno'}`)
-
-      // Regenerar la respuesta con el turno real (la primera respuesta no se guarda)
-      const contextoConTurno = {
-        turnoAsignado: turno,
-        conductorDisponible: conductor !== null,
+      const saludo = sesion.clienteNombre ? `${sesion.clienteNombre}, ` : ''
+      respuesta = {
+        texto: `Listo ${saludo}su servicio quedo registrado. Estaremos enviando un motocarro en la mayor brevedad posible. Muchas gracias.`,
+        origen: sesion.origenExtractado,
+        destino: sesion.destinoExtractado,
+        finalizar: true,
       }
-      respuesta = await generarRespuesta(sesion.historialConversacion, contextoConTurno)
-      actualizarDatosExtraidos(sesion, respuesta)
+      logger.llamada(sesion.callSid, `Confirmación generada en código: "${respuesta.texto}"`)
     }
 
     // Agregar la respuesta final al historial (una sola vez, con o sin turno)
     sesion.historialConversacion.push({ role: 'assistant', content: respuesta.texto })
     sesion.transcripcionCompleta.push(`Operador: ${respuesta.texto}`)
 
-    // Crear el servicio en BD cuando ya tenemos todos los datos y aún no se ha creado
+    // Crear el servicio en BD (destino puede ser null, no es obligatorio)
     if (
       sesion.origenExtractado &&
-      sesion.destinoExtractado &&
       sesion.clienteId &&
-      sesion.turnoAsignado &&
+      sesion.servicioRegistrado &&
       !sesion.servicioId
     ) {
       // No esperar: crear en segundo plano para no aumentar la latencia
@@ -367,30 +435,45 @@ async function procesarTranscripcion(sesion, texto, connection) {
       })
     }
 
-    // Enviar la respuesta de audio al cliente
+    // Enviar la respuesta real sin 'clear': los chunks se encolan en Twilio
+    // después de los del ACK, que ya están en el buffer desde el inicio.
+    // El usuario oye: ACK ("Un momento...") → respuesta real, en secuencia.
     if (respuesta.texto) {
-      await enviarAudioATwilio(sesion, respuesta.texto, connection)
+      await enviarAudioATwilio(sesion, respuesta.texto, connection, 'audio-completado', null, true)
     }
 
-    // Si Gemini indica que la conversación terminó, programar el cierre
+    // Si la conversación terminó, señalizar para colgar cuando el audio de despedida
+    // termine de reproducirse en Twilio (evento mark 'audio-completado').
+    // El cierre lo maneja el mark handler para garantizar que el audio se oiga completo.
     if (respuesta.finalizar) {
-      logger.llamada(sesion.callSid, 'IA indica fin de conversación')
+      logger.llamada(sesion.callSid, 'Conversación finalizada — esperando fin de audio para colgar')
       sesion.llamadaActiva = false
+      sesion.cerrarTrasAudio = true
 
-      // Esperar que el audio termine de reproducirse antes de finalizar
+      // Seguridad: si el mark nunca llega (llamada caída, etc.), cerrar a los 15s
       setTimeout(async () => {
-        await finalizarSesion(sesion)
-      }, 4000)
+        if (!sesion._finalizando) {
+          logger.llamada(sesion.callSid, 'Timeout de seguridad — colgando')
+          await finalizarSesion(sesion)
+          try {
+            if (connection.socket.readyState === 1) connection.socket.close()
+          } catch {}
+        }
+      }, 15000)
     }
   } catch (error) {
     logger.error(`Error procesando transcripción [${sesion.callSid}]: ${error.message}`, {
       stack: error.stack,
     })
-    // Respuesta de error amigable para el cliente
+    // El error viene después del ACK, enviamos la respuesta de error sin 'clear'
+    // para que suene después del ACK si aún está en reproducción.
     await enviarAudioATwilio(
       sesion,
       'Disculpe, tuve un inconveniente. Podria repetir por favor?',
-      connection
+      connection,
+      'audio-completado',
+      null,
+      true
     ).catch(() => {})
   } finally {
     sesion.procesando = false
@@ -402,71 +485,205 @@ async function procesarTranscripcion(sesion, texto, connection) {
 // ─────────────────────────────────────────────────────────────
 
 /**
+ * Palabras con las que NO puede terminar un origen válido.
+ * Si el texto extraído termina con alguna de estas, es una frase incompleta
+ * o una pregunta — no una ubicación real.
+ */
+const PALABRAS_FRASE_INCOMPLETA = new Set([
+  'donde', 'adonde', 'dónde',
+  'que', 'qué', 'cual', 'cuál', 'cuales', 'cuáles',
+  'para', 'hacia', 'hasta',
+  'con', 'sin', 'de', 'del', 'en', 'al', 'a',
+  'y', 'o', 'pero', 'sino',
+  'como', 'cómo', 'cuando', 'cuándo',
+  'si', 'porque', 'porqué',
+])
+
+/**
+ * Valida que el texto extraído por Gemini sea un origen geográfico plausible.
+ * Rechaza frases incompletas, preguntas y textos demasiado cortos.
+ *
+ * @param {string} texto - Texto candidato a origen
+ * @returns {boolean} true si parece una ubicación válida
+ */
+function esOrigenValido(texto) {
+  if (!texto || texto.trim().length < 4) return false
+
+  const palabras = texto.trim().toLowerCase().split(/\s+/)
+  const ultimaPalabra = palabras[palabras.length - 1].replace(/[?.,!;:]$/, '')
+
+  if (PALABRAS_FRASE_INCOMPLETA.has(ultimaPalabra)) return false
+
+  return true
+}
+
+/**
  * Actualiza los datos extraídos de la conversación en el estado de sesión.
- * Solo actualiza si el valor nuevo no es null y el campo aún no se ha rellenado.
+ * - El origen se puede ACTUALIZAR (corrección) mientras el servicio no esté registrado.
+ * - Si el origen cambia, se resetea origenConfirmado para pedir confirmación del nuevo lugar.
+ * - confirmarOrigen solo se acepta si ya hay un origenExtractado válido.
  */
 function actualizarDatosExtraidos(sesion, respuesta) {
-  if (respuesta.origen && !sesion.origenExtractado) {
-    sesion.origenExtractado = respuesta.origen
-    logger.llamada(sesion.callSid, `Origen capturado: "${respuesta.origen}"`)
+  if (respuesta.nombre && !sesion.clienteNombre) {
+    sesion.clienteNombre = respuesta.nombre
+    logger.llamada(sesion.callSid, `Nombre capturado: "${respuesta.nombre}"`)
+    // Persistir en BD en segundo plano (no bloquear el flujo)
+    if (sesion.clienteId) {
+      actualizarNombreCliente(sesion.clienteId, respuesta.nombre).catch(() => {})
+    }
   }
+
+  // Origen: aceptar mientras el servicio no esté registrado (permite correcciones)
+  let origenCambioEnEsteTurno = false
+  if (respuesta.origen && !sesion.servicioRegistrado) {
+    if (esOrigenValido(respuesta.origen)) {
+      if (sesion.origenExtractado && sesion.origenExtractado !== respuesta.origen) {
+        // El cliente corrigió el lugar — resetear confirmación
+        logger.llamada(sesion.callSid, `Origen CORREGIDO: "${sesion.origenExtractado}" → "${respuesta.origen}"`)
+        sesion.origenConfirmado = false
+        origenCambioEnEsteTurno = true
+      } else if (!sesion.origenExtractado) {
+        logger.llamada(sesion.callSid, `Origen capturado: "${respuesta.origen}"`)
+      }
+      sesion.origenExtractado = respuesta.origen
+    } else {
+      logger.warn(`[VALIDACION] Origen rechazado (frase incompleta o inválida): "${respuesta.origen}"`)
+    }
+  }
+
+  // Confirmación del origen: no se acepta si el origen cambió en este mismo turno
+  // (evita confirmar automáticamente un lugar recién corregido)
+  if (respuesta.confirmarOrigen && sesion.origenExtractado && !sesion.origenConfirmado && !origenCambioEnEsteTurno) {
+    sesion.origenConfirmado = true
+    logger.llamada(sesion.callSid, `Origen confirmado por el cliente: "${sesion.origenExtractado}"`)
+  }
+
   if (respuesta.destino && !sesion.destinoExtractado) {
     sesion.destinoExtractado = respuesta.destino
     logger.llamada(sesion.callSid, `Destino capturado: "${respuesta.destino}"`)
   }
-  if (respuesta.turno && !sesion.turnoAsignado) {
-    sesion.turnoAsignado = respuesta.turno
-  }
 }
 
 /**
- * Crea el registro de servicio en Supabase y notifica al conductor.
+ * Crea el registro de servicio en Supabase.
+ * El conductor NO se asigna automáticamente — lo aceptará desde la app móvil.
  */
 async function crearServicioEnBD(sesion) {
   const servicio = await crearServicio({
     clienteId: sesion.clienteId,
-    conductorId: sesion.conductorAsignado?.id || null,
+    conductorId: null, // Los conductores aceptan el servicio desde la app
     origen: sesion.origenExtractado,
-    destino: sesion.destinoExtractado,
-    numeroTurno: sesion.turnoAsignado,
+    destino: sesion.destinoExtractado || null,
+    // numeroTurno omitido — el trigger del DB lo asigna automáticamente
   })
 
   sesion.servicioId = servicio.id
-  logger.llamada(sesion.callSid, `Servicio en BD: id=${servicio.id} | turno #${servicio.numero_turno}`)
+  logger.llamada(sesion.callSid, `Servicio en BD: id=${servicio.id} | turno #${servicio.numero_turno} | estado: ${servicio.estado}`)
+}
 
-  // Notificar al conductor si fue asignado
-  if (sesion.conductorAsignado) {
-    await crearNotificacion({
-      servicioId: servicio.id,
-      conductorId: sesion.conductorAsignado.id,
-      tipo: 'nuevo_servicio',
-      mensaje: `Nuevo servicio turno #${sesion.turnoAsignado}. Recoge en: ${sesion.origenExtractado}. Destino: ${sesion.destinoExtractado}. Tel cliente: ${sesion.telefonoLlamante}`,
-    })
+/**
+ * Envía el ACK pre-cacheado al detectar el PRIMER INTERIM del turno.
+ * A diferencia de enviarACKDesdeCache, NO activa botHablando — el usuario puede
+ * seguir hablando y el sistema procesará el is_final cuando llegue.
+ * botHablando se activa después en procesarTranscripcion cuando llega el is_final.
+ */
+function enviarACKInterim(sesion, connection) {
+  if (!sesion.llamadaActiva || !sesion.streamSid) return
+  if (connection.socket.readyState !== 1) return
+
+  const chunks = getACKAudioChunks()
+  if (!chunks.length) return
+
+  connection.socket.send(JSON.stringify({ event: 'clear', streamSid: sesion.streamSid }))
+
+  for (const chunkBase64 of chunks) {
+    if (connection.socket.readyState !== 1) break
+    connection.socket.send(JSON.stringify({
+      event: 'media',
+      streamSid: sesion.streamSid,
+      media: { payload: chunkBase64 },
+    }))
   }
+
+  connection.socket.send(JSON.stringify({
+    event: 'mark',
+    streamSid: sesion.streamSid,
+    mark: { name: 'ack-completado' },
+  }))
+
+  logger.llamada(sesion.callSid, `ACK interim enviado (${chunks.length} chunks) — esperando is_final`)
+}
+
+/**
+ * Envía el ACK pre-cacheado ("Un momento por favor.") directamente a Twilio
+ * sin llamar a ElevenLabs. Al estar en memoria, los chunks se envían de forma
+ * síncrona e instantánea, garantizando que Twilio los reciba antes de que
+ * llegue la respuesta real de Gemini.
+ *
+ * @param {Object} sesion - Estado de la sesión
+ * @param {Object} connection - Conexión WebSocket con Twilio
+ */
+function enviarACKDesdeCache(sesion, connection) {
+  if (!sesion.llamadaActiva || !sesion.streamSid) return
+  if (connection.socket.readyState !== 1) return
+
+  const chunks = getACKAudioChunks()
+  if (!chunks.length) {
+    logger.warn(`[ACK] Cache no disponible — omitiendo ACK`)
+    return
+  }
+
+  // Silenciar Deepgram y limpiar audio anterior
+  if (sesion._botHablandoTimer) { clearTimeout(sesion._botHablandoTimer); sesion._botHablandoTimer = null }
+  sesion.botHablando = true
+  connection.socket.send(JSON.stringify({ event: 'clear', streamSid: sesion.streamSid }))
+
+  // Enviar todos los chunks del ACK en un solo ciclo síncrono
+  for (const chunkBase64 of chunks) {
+    if (connection.socket.readyState !== 1) break
+    connection.socket.send(JSON.stringify({
+      event: 'media',
+      streamSid: sesion.streamSid,
+      media: { payload: chunkBase64 },
+    }))
+  }
+
+  // Marca de sincronización (ignorada por el mark handler, solo para orden de cola)
+  connection.socket.send(JSON.stringify({
+    event: 'mark',
+    streamSid: sesion.streamSid,
+    mark: { name: 'ack-completado' },
+  }))
+
+  logger.llamada(sesion.callSid, `ACK enviado desde cache (${chunks.length} chunks)`)
 }
 
 /**
  * Convierte texto a audio con ElevenLabs y lo envía en streaming a Twilio.
- * Primero limpia el buffer de audio de Twilio para interrumpir cualquier audio anterior.
  *
  * @param {Object} sesion - Estado de la sesión
  * @param {string} texto - Texto a sintetizar
  * @param {Object} connection - Conexión WebSocket con Twilio
+ * @param {string} markName - Nombre de la marca de sincronización (default: 'audio-completado')
+ * @param {Function|null} abortar - Función que devuelve true para cancelar el streaming en curso
+ * @param {boolean} sinClear - Si true, no envía 'clear' a Twilio (para encolar después del ACK)
  */
-async function enviarAudioATwilio(sesion, texto, connection) {
+async function enviarAudioATwilio(sesion, texto, connection, markName = 'audio-completado', abortar = null, sinClear = false) {
   if (!sesion.llamadaActiva || !sesion.streamSid) return
   if (connection.socket.readyState !== 1) return // 1 = OPEN
 
   try {
-    // Silenciar Deepgram: el bot va a hablar, no procesar eco
-    if (sesion._botHablandoTimer) { clearTimeout(sesion._botHablandoTimer); sesion._botHablandoTimer = null }
-    sesion.botHablando = true
+    if (!sinClear) {
+      // Silenciar Deepgram: el bot va a hablar, no procesar eco
+      if (sesion._botHablandoTimer) { clearTimeout(sesion._botHablandoTimer); sesion._botHablandoTimer = null }
+      sesion.botHablando = true
 
-    // Limpiar audio en cola de Twilio (interrumpir si había algo reproduciéndose)
-    connection.socket.send(JSON.stringify({
-      event: 'clear',
-      streamSid: sesion.streamSid,
-    }))
+      // Limpiar audio en cola de Twilio (interrumpir si había algo reproduciéndose)
+      connection.socket.send(JSON.stringify({
+        event: 'clear',
+        streamSid: sesion.streamSid,
+      }))
+    }
 
     // Generar audio con ElevenLabs y enviarlo en streaming
     await textToSpeechStream(
@@ -481,16 +698,17 @@ async function enviarAudioATwilio(sesion, texto, connection) {
           media: { payload: chunkBase64 },
         }))
       },
-      // Al terminar el audio: enviar marca de sincronización
+      // Al terminar el audio: enviar marca de sincronización (solo si no fue abortado)
       () => {
         if (!sesion.llamadaActiva || connection.socket.readyState !== 1) return
 
         connection.socket.send(JSON.stringify({
           event: 'mark',
           streamSid: sesion.streamSid,
-          mark: { name: 'audio-completado' },
+          mark: { name: markName },
         }))
-      }
+      },
+      abortar
     )
   } catch (error) {
     logger.error(`Error enviando audio a Twilio [${sesion.callSid}]: ${error.message}`)

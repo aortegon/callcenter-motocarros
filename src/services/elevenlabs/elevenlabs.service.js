@@ -37,9 +37,10 @@ function encontrarOffsetData(buffer) {
  *
  * @param {string} texto - Texto a sintetizar
  * @param {Function} onChunk - Callback(chunkBase64: string) por cada chunk de audio
- * @param {Function} onFin - Callback() cuando el audio termina de generarse
+ * @param {Function} onFin - Callback() cuando el audio termina de generarse (no se llama si se aborta)
+ * @param {Function|null} abortar - Función opcional que devuelve true para cancelar el streaming
  */
-async function textToSpeechStream(texto, onChunk, onFin) {
+async function textToSpeechStream(texto, onChunk, onFin, abortar = null) {
   // output_format y optimize_streaming_latency van como query params (no en el body)
   const params = new URLSearchParams({
     output_format: 'ulaw_8000',
@@ -58,8 +59,9 @@ async function textToSpeechStream(texto, onChunk, onFin) {
     body: JSON.stringify({
       text: texto,
       model_id: MODELO_ID,
+      speed: 0.9,
       voice_settings: {
-        stability: 0.5,
+        stability: 0.7,
         similarity_boost: 0.75,
         style: 0.0,
         use_speaker_boost: true,
@@ -79,11 +81,19 @@ async function textToSpeechStream(texto, onChunk, onFin) {
   const reader = response.body.getReader()
   let bytesTotales = 0
   let primerChunk = true
+  let abortado = false
 
   while (true) {
     const { done, value } = await reader.read()
 
     if (done) break
+
+    // Si se solicita abortar: cancelar la petición HTTP y salir sin llamar onFin
+    if (abortar?.()) {
+      abortado = true
+      reader.cancel().catch(() => {})
+      break
+    }
 
     if (value && value.length > 0) {
       let chunk = Buffer.from(value)
@@ -118,9 +128,10 @@ async function textToSpeechStream(texto, onChunk, onFin) {
     }
   }
 
-  logger.warn(`[DIAG] ElevenLabs TTS completado: ${bytesTotales} bytes totales`)
+  logger.warn(`[DIAG] ElevenLabs TTS completado: ${bytesTotales} bytes totales | abortado: ${abortado}`)
 
-  if (onFin) onFin()
+  // No llamar onFin si se abortó: evita enviar la marca de sincronización a Twilio
+  if (!abortado && onFin) onFin()
 }
 
 /**
@@ -138,7 +149,49 @@ async function textToSpeechBuffer(texto) {
   return Buffer.concat(chunks)
 }
 
+// ─────────────────────────────────────────────────────────────
+//  CACHE DEL ACK
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Chunks Base64 del audio "Un momento por favor." pre-generado.
+ * null = aún no inicializado. [] = generación fallida. [chunks] = listo para usar.
+ */
+let ackAudioChunks = null
+
+/**
+ * Pre-genera el audio del ACK ("Un momento por favor.") usando ElevenLabs
+ * y lo almacena en memoria. Se llama una sola vez al cargar el módulo.
+ * Así el ACK se envía instantáneamente a Twilio sin latencia de API.
+ */
+async function inicializarACKCache() {
+  const chunks = []
+  await textToSpeechStream(
+    'Un momento por favor.',
+    (chunkBase64) => chunks.push(chunkBase64),
+    () => {}
+  )
+  ackAudioChunks = chunks
+  logger.warn(`[ACK] Cache inicializado: ${chunks.length} chunks`)
+}
+
+/**
+ * Retorna los chunks Base64 del audio ACK pre-generado.
+ * Si el cache no está listo, retorna array vacío (ACK se omite silenciosamente).
+ * @returns {string[]}
+ */
+function getACKAudioChunks() {
+  return ackAudioChunks || []
+}
+
+// Inicializar cache al cargar el módulo (fire-and-forget)
+inicializarACKCache().catch((e) => {
+  logger.warn(`[ACK] No se pudo pre-generar cache: ${e.message}`)
+  ackAudioChunks = []
+})
+
 module.exports = {
   textToSpeechStream,
   textToSpeechBuffer,
+  getACKAudioChunks,
 }

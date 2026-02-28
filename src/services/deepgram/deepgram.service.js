@@ -14,26 +14,35 @@ const deepgramClient = createClient(env.DEEPGRAM_API_KEY)
  * @param {string} callSid - ID de la llamada Twilio para logging
  * @param {Function} onTranscripcionFinal - Callback(texto: string) al detectar fin de frase
  * @param {Function} onError - Callback(error) en caso de error de conexión
+ * @param {Function} [onPrimerInterim] - Callback() al recibir el primer interim de cada turno (para ACK inmediato)
  * @returns {Object} Conexión de Deepgram lista para recibir audio
  */
-function crearConexionDeepgram(callSid, onTranscripcionFinal, onError) {
+function crearConexionDeepgram(callSid, onTranscripcionFinal, onError, onPrimerInterim) {
   const conexion = deepgramClient.listen.live({
-    model: 'nova-2',
-    language: 'es',          // Español (incluye variantes latinoamericanas)
-    encoding: 'mulaw',        // Formato de audio que envía Twilio
-    sample_rate: 8000,        // Frecuencia de muestreo de Twilio
-    channels: 1,              // Mono
-    smart_format: true,       // Formatea números, fechas, moneda automáticamente
-    interim_results: true,    // Resultados parciales para acumulación
-    utterance_end_ms: 1200,   // Tiempo de silencio para fin de expresión (mínimo 1000ms)
-    vad_events: true,         // Eventos de detección de actividad de voz
-    endpointing: 300,         // Tiempo para fin de frase (ms)
+    model: 'nova-3',           // Modelo más reciente de Deepgram, mejor soporte español y VAD
+    language: 'es',            // Español (incluye variantes latinoamericanas)
+    encoding: 'mulaw',         // Formato de audio que envía Twilio
+    sample_rate: 8000,         // Frecuencia de muestreo de Twilio
+    channels: 1,               // Mono
+    smart_format: true,        // Formatea números, fechas, moneda automáticamente
+    interim_results: true,     // Resultados parciales para acumulación
+    utterance_end_ms: 1500,    // Silencio para UtteranceEnd — reducido para respuesta más rápida
+    vad_events: true,          // Eventos de detección de actividad de voz
+    endpointing: 150,          // Silencio para speech_final — más agresivo, detecta pausas naturales del habla
   })
 
-  // Texto acumulado de los resultados finales parciales
+  // Texto acumulado de segmentos is_final (más confiable que interim)
   let transcripcionAcumulada = ''
-  // Timer de fallback: procesa lo acumulado si pasan 1.5s sin speech_final
+  // Último texto interim recibido (respaldo si no hay is_final aún)
+  let ultimoInterim = ''
+  // Timer de respaldo: se reinicia solo en is_final. Dispara 1500ms después del último is_final.
   let fallbackTimer = null
+  // Timer post-ACK: arranca cuando se envía el ACK (primer interim). Se reinicia en cada nuevo
+  // interim. Si el usuario para de hablar 2000ms sin que llegue is_final, procesa ultimoInterim.
+  // Evita que la llamada quede muda mientras Deepgram acumula 20s de audio sin enviar is_final.
+  let postACKTimer = null
+  // Controla que onPrimerInterim se dispare solo una vez por turno
+  let primerInterimEnviado = false
 
   // Verificar estado inicial 2s después de crear (para detectar rechazo inmediato)
   setTimeout(() => {
@@ -82,41 +91,80 @@ function crearConexionDeepgram(callSid, onTranscripcionFinal, onError) {
     if (!texto) return
 
     if (esFinal) {
-      // Acumular texto de segmentos finalizados
+      // Segmento is_final: acumular y limpiar interim (is_final > interim)
       transcripcionAcumulada += (transcripcionAcumulada ? ' ' : '') + texto
-      logger.llamada(callSid, `Transcripción parcial acumulada: "${transcripcionAcumulada}"`)
+      ultimoInterim = ''
+      logger.llamada(callSid, `Acumulado (is_final): "${transcripcionAcumulada}"`)
 
-      if (esFraseFinal && transcripcionAcumulada) {
-        // speech_final detectado: cancelar fallback y procesar inmediatamente
+      if (esFraseFinal) {
+        // speech_final: señal definitiva — procesar de inmediato, cancelar todos los timers.
         if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null }
+        if (postACKTimer) { clearTimeout(postACKTimer); postACKTimer = null }
         const textoCompleto = transcripcionAcumulada.trim()
         transcripcionAcumulada = ''
         logger.llamada(callSid, `Frase detectada (speech_final): "${textoCompleto}"`)
         onTranscripcionFinal(textoCompleto)
-      } else {
-        // speech_final no llegó aún: iniciar/reiniciar timer de fallback (1.5s)
-        if (fallbackTimer) clearTimeout(fallbackTimer)
-        fallbackTimer = setTimeout(() => {
-          fallbackTimer = null
-          if (transcripcionAcumulada.trim()) {
-            const textoCompleto = transcripcionAcumulada.trim()
-            transcripcionAcumulada = ''
-            logger.llamada(callSid, `Frase detectada (fallback_timer): "${textoCompleto}"`)
-            onTranscripcionFinal(textoCompleto)
+        return
+      }
+
+      // Timer de respaldo: solo se activa/reinicia tras is_final confirmado (nunca en interim).
+      // Solo procesa texto is_final acumulado — nunca interim.
+      // Si solo hay interim sin is_final, UtteranceEnd es el único disparador.
+      if (fallbackTimer) clearTimeout(fallbackTimer)
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null
+        const textoCompleto = transcripcionAcumulada.trim()
+        if (textoCompleto) {
+          transcripcionAcumulada = ''
+          ultimoInterim = ''
+          logger.llamada(callSid, `Frase detectada (fallback 1500ms): "${textoCompleto}"`)
+          onTranscripcionFinal(textoCompleto)
+        }
+      }, 1500)
+    } else {
+      // Interim: usuario hablando — guardar por si no llega is_final.
+      // NO se reinicia el fallbackTimer aquí: evita procesar texto parcial no confirmado.
+      ultimoInterim = texto
+      // Primer interim del turno: notificar para enviar ACK inmediato al usuario
+      if (!primerInterimEnviado && onPrimerInterim) {
+        primerInterimEnviado = true
+        onPrimerInterim()
+      }
+      // Post-ACK timer: se reinicia en cada interim tras el primer ACK.
+      // Captura el mejor texto disponible en el momento que arranca y lo envía si el usuario
+      // para de hablar 2000ms sin que llegue is_final.
+      // Caso real: usuario dice "para la galería" (interims, sin is_final aún) y luego "Aló Aló"
+      // esperando respuesta — cada "Aló" reinicia el contador de silencio de Deepgram, pero aquí
+      // el timer simplemente espera a que pare de hablar.
+      if (primerInterimEnviado) {
+        if (postACKTimer) clearTimeout(postACKTimer)
+        postACKTimer = setTimeout(() => {
+          postACKTimer = null
+          // Si ya hay is_final acumulado, el fallbackTimer lo manejará — no interferir
+          if (transcripcionAcumulada.trim()) return
+          const textoInterim = ultimoInterim.trim()
+          if (textoInterim) {
+            ultimoInterim = ''
+            logger.llamada(callSid, `Frase detectada (post-ACK 2000ms): "${textoInterim}"`)
+            onTranscripcionFinal(textoInterim)
           }
-        }, 1500)
+        }, 2000)
       }
     }
   })
 
-  // Fin de expresión por silencio prolongado (utterance_end_ms)
+  // UtteranceEnd: silencio prolongado confirmado por Deepgram (1500ms).
+  // Cancela todos los timers y procesa inmediatamente.
   conexion.on(LiveTranscriptionEvents.UtteranceEnd, () => {
     if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null }
-    if (transcripcionAcumulada.trim()) {
-      const textoCompleto = transcripcionAcumulada.trim()
+    if (postACKTimer) { clearTimeout(postACKTimer); postACKTimer = null }
+    const textoFinal = transcripcionAcumulada.trim() || ultimoInterim.trim()
+    logger.warn(`[DG] UtteranceEnd recibido | texto: "${textoFinal.substring(0, 60)}"`)
+    if (textoFinal) {
       transcripcionAcumulada = ''
-      logger.llamada(callSid, `Frase detectada (utterance_end): "${textoCompleto}"`)
-      onTranscripcionFinal(textoCompleto)
+      ultimoInterim = ''
+      logger.llamada(callSid, `Frase detectada (utterance_end): "${textoFinal}"`)
+      onTranscripcionFinal(textoFinal)
     }
   })
 
@@ -134,7 +182,10 @@ function crearConexionDeepgram(callSid, onTranscripcionFinal, onError) {
   // Método para descartar texto acumulado (ej: eco del bot)
   conexion.resetearAcumulador = () => {
     if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null }
+    if (postACKTimer) { clearTimeout(postACKTimer); postACKTimer = null }
     transcripcionAcumulada = ''
+    ultimoInterim = ''
+    primerInterimEnviado = false
     logger.llamada(callSid, 'Acumulador Deepgram reseteado')
   }
 

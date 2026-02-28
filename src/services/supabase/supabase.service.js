@@ -53,35 +53,6 @@ async function buscarOCrearCliente(telefono) {
 }
 
 /**
- * Calcula el siguiente número de turno del día actual.
- * Cuenta los servicios creados hoy y suma 1.
- * @returns {Promise<number>} Número de turno para el nuevo servicio
- */
-async function obtenerSiguienteTurno() {
-  try {
-    const hoy = new Date()
-    // Inicio y fin del día actual en UTC
-    const inicioDia = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate(), 0, 0, 0).toISOString()
-    const finDia = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate(), 23, 59, 59).toISOString()
-
-    const { count, error } = await supabase
-      .from('servicios')
-      .select('*', { count: 'exact', head: true })
-      .gte('fecha_creacion', inicioDia)
-      .lte('fecha_creacion', finDia)
-
-    if (error) throw error
-
-    const siguienteTurno = (count || 0) + 1
-    logger.debug(`Siguiente número de turno del día: #${siguienteTurno}`)
-    return siguienteTurno
-  } catch (error) {
-    logger.error(`Error en obtenerSiguienteTurno: ${error.message}`)
-    return 1 // Valor por defecto si hay error
-  }
-}
-
-/**
  * Busca el conductor disponible con mejor calificación.
  * Estado 1 = disponible.
  * @returns {Promise<{id: string, nombre_completo: string, telefono: string}|null>}
@@ -113,64 +84,38 @@ async function buscarConductorDisponible() {
 
 /**
  * Crea un nuevo servicio de transporte en la base de datos.
- * Asigna conductor y vehículo si están disponibles.
+ * El número de turno es asignado automáticamente por el trigger del DB.
  * @param {Object} params
  * @param {string} params.clienteId - ID del cliente
  * @param {string|null} params.conductorId - ID del conductor (puede ser null)
  * @param {string} params.origen - Dirección de recogida
- * @param {string} params.destino - Dirección de destino
- * @param {number} params.numeroTurno - Número de turno asignado
+ * @param {string|null} params.destino - Dirección de destino (opcional)
  * @returns {Promise<{id: string, numero_turno: number, estado: number}>}
  */
-async function crearServicio({ clienteId, conductorId, origen, destino, numeroTurno }) {
+async function crearServicio({ clienteId, conductorId, origen, destino }) {
   try {
-    // Buscar el vehículo activo del conductor si hay uno asignado
-    let vehiculoId = null
-    if (conductorId) {
-      const { data: vehiculo } = await supabase
-        .from('vehiculos')
-        .select('id')
-        .eq('conductor_id', conductorId)
-        .eq('estado', 1) // 1 = activo
-        .maybeSingle()
-
-      vehiculoId = vehiculo?.id || null
-    }
-
-    // Determinar estado inicial: 2=asignado si hay conductor, 1=pendiente si no
-    const estadoInicial = conductorId ? 2 : 1
+    // Determinar estado inicial: 1=pendiente (conductor acepta desde la app)
+    const estadoInicial = 1
     const ahora = new Date().toISOString()
 
     const { data: servicio, error } = await supabase
       .from('servicios')
       .insert({
-        numero_turno: numeroTurno,
         cliente_id: clienteId,
         conductor_id: conductorId || null,
-        vehiculo_id: vehiculoId,
         origen,
-        destino,
+        destino: destino || null,
         estado: estadoInicial,
         solicitado_en: ahora,
-        asignado_en: conductorId ? ahora : null,
       })
       .select('id, numero_turno, estado')
       .single()
 
     if (error) throw error
 
-    // Marcar al conductor como ocupado
-    if (conductorId) {
-      await supabase
-        .from('conductores')
-        .update({ estado: 2, fecha_actualizacion: ahora }) // 2 = ocupado
-        .eq('id', conductorId)
-    }
-
     // Incrementar contador de servicios del cliente
     await incrementarServiciosCliente(clienteId)
 
-    logger.info(`Servicio creado: turno #${numeroTurno} | id: ${servicio.id} | estado: ${estadoInicial}`)
     return servicio
   } catch (error) {
     logger.error(`Error en crearServicio: ${error.message}`)
@@ -274,12 +219,31 @@ async function crearNotificacion({ servicioId, conductorId, tipo, mensaje }) {
   }
 }
 
+/**
+ * Actualiza el nombre de un cliente en la base de datos.
+ * Se llama cuando el cliente lo proporciona durante la llamada.
+ * @param {string} clienteId
+ * @param {string} nombre
+ */
+async function actualizarNombreCliente(clienteId, nombre) {
+  try {
+    await supabase
+      .from('clientes')
+      .update({ nombre, fecha_actualizacion: new Date().toISOString() })
+      .eq('id', clienteId)
+
+    logger.info(`Nombre actualizado para cliente ${clienteId}: "${nombre}"`)
+  } catch (error) {
+    logger.warn(`No se pudo actualizar nombre del cliente ${clienteId}: ${error.message}`)
+  }
+}
+
 module.exports = {
   supabase,
   buscarOCrearCliente,
-  obtenerSiguienteTurno,
   buscarConductorDisponible,
   crearServicio,
   guardarLlamada,
   crearNotificacion,
+  actualizarNombreCliente,
 }
